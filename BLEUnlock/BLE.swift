@@ -35,22 +35,29 @@ class Device: NSObject {
     var scanTimer: Timer?
     var macAddr: String?
     var blName: String?
-    
+    private var systemInfoLoaded = false
+
+    // The description is rebuilt on every advertisement while scanning, so query the
+    // system Bluetooth databases and plist only once per device.
+    private func loadSystemInfo() {
+        guard !systemInfoLoaded else { return }
+        systemInfoLoaded = true
+        if let info = getLEDeviceInfoFromUUID(uuid.description) {
+            blName = info.name
+            macAddr = info.macAddr
+        }
+        if macAddr == nil {
+            macAddr = getMACFromUUID(uuid.description)
+        }
+        if let mac = macAddr, blName == nil {
+            blName = getNameFromMAC(mac)
+        }
+    }
+
     override var description: String {
         get {
-            if macAddr == nil || blName == nil {
-                if let info = getLEDeviceInfoFromUUID(uuid.description) {
-                    blName = info.name
-                    macAddr = info.macAddr
-                }
-            }
-            if macAddr == nil {
-                macAddr = getMACFromUUID(uuid.description)
-            }
-            if let mac = macAddr {
-                if blName == nil {
-                    blName = getNameFromMAC(mac)
-                }
+            loadSystemInfo()
+            if macAddr != nil {
                 if let name = blName {
                     // If it's just "iPhone" or "iPad", there's a chance we can get the model name in the following code
                     if name != "iPhone" && name != "iPad" {
@@ -77,17 +84,16 @@ class Device: NSObject {
                 return mod
             }
             // iBeacon
-            if let adv = advData {
-                if adv.count >= 25 {
-                    var iBeaconPrefix : [uint16] = [0x004c, 0x01502]
-                    if adv[0...3] == Data(bytes: &iBeaconPrefix, count: 4) {
-                        let major = uint16(adv[20]) << 8 | uint16(adv[21])
-                        let minor = uint16(adv[22]) << 8 | uint16(adv[23])
-                        let tx = Int8(bitPattern: adv[24])
-                        let distance = pow(10, Double(Int(tx) - rssi)/20.0)
-                        let d = String(format:"%.1f", distance)
-                        return "iBeacon [\(major), \(minor)] \(d)m"
-                    }
+            if let data = advData {
+                let adv = [UInt8](data)
+                // Apple company ID 0x004C (little endian), iBeacon type 0x02, length 0x15.
+                if adv.count >= 25 && adv[0...3] == [0x4c, 0x00, 0x02, 0x15] {
+                    let major = UInt16(adv[20]) << 8 | UInt16(adv[21])
+                    let minor = UInt16(adv[22]) << 8 | UInt16(adv[23])
+                    let tx = Int8(bitPattern: adv[24])
+                    let distance = pow(10, Double(Int(tx) - rssi)/20.0)
+                    let d = String(format:"%.1f", distance)
+                    return "iBeacon [\(major), \(minor)] \(d)m"
                 }
             }
             if let name = blName {
@@ -161,7 +167,8 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func stopScanning() {
         scanMode = false
-        if activeModeTimer != nil {
+        // Passive monitoring keeps scanning; nothing else needs it.
+        if activeModeTimer != nil || monitoredUUID == nil {
             centralMgr.stopScan()
         }
     }

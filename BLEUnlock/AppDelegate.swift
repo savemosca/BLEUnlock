@@ -34,7 +34,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
     var systemSleep = false
     var connected = false
     var nowPlayingWasPlaying = false
-    var aboutBox: AboutBox? = nil
     var wakeTimer: Timer?
     private var systemWakeTimer: Timer?
     var manualLock = false
@@ -288,7 +287,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
                     print("Waking display")
                     wakeDisplay()
                     cancelWakeTimer()
-                    wakeTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true, block: { _ in
+                    var retries = 0
+                    wakeTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true, block: { [weak self] timer in
+                        retries += 1
+                        // Give up if the display never reports waking, e.g. with the lid closed.
+                        guard retries <= 30 else {
+                            timer.invalidate()
+                            self?.wakeTimer = nil
+                            return
+                        }
                         print("Retrying waking display")
                         wakeDisplay()
                     })
@@ -453,18 +460,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
         alert.runModal()
     }
     
-    func storePassword(_ password: String) {
-        let pw = password.data(using: .utf8)!
-        
-        let query: [String: Any] = [
+    private var passwordQuery: [String: Any] {
+        [
             String(kSecClass): kSecClassGenericPassword,
             String(kSecAttrAccount): NSUserName(),
             String(kSecAttrService): Bundle.main.bundleIdentifier ?? "BLEUnlock",
-            String(kSecAttrLabel): "BLEUnlock",
-            String(kSecValueData): pw,
         ]
-        SecItemDelete(query as CFDictionary)
-        let status = SecItemAdd(query as CFDictionary, nil)
+    }
+
+    func storePassword(_ password: String) {
+        let attributes: [String: Any] = [
+            String(kSecAttrLabel): "BLEUnlock",
+            String(kSecValueData): Data(password.utf8),
+        ]
+        // Update in place, so an existing item is never left deleted if adding fails.
+        var status = SecItemUpdate(passwordQuery as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            let query = passwordQuery.merging(attributes) { $1 }
+            status = SecItemAdd(query as CFDictionary, nil)
+        }
         guard status == errSecSuccess else {
             let err = SecCopyErrorMessageString(status, nil)
             errorModal("Failed to store password to Keychain", info: err as String? ?? "Status \(status)")
@@ -474,12 +488,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
 
     @discardableResult
     func deletePassword() -> Bool {
-        let query: [String: Any] = [
-            String(kSecClass): kSecClassGenericPassword,
-            String(kSecAttrAccount): NSUserName(),
-            String(kSecAttrService): Bundle.main.bundleIdentifier ?? "BLEUnlock",
-        ]
-        let status = SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(passwordQuery as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             let info = SecCopyErrorMessageString(status, nil) as String? ?? "Status \(status)"
             errorModal(t("password_removal_failed"), info: t("password_removal_failed_info") + "\n\n" + info)
@@ -489,14 +498,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
     }
 
     func fetchPassword(warn: Bool = false) -> String? {
-        let query: [String: Any] = [
-            String(kSecClass): kSecClassGenericPassword,
-            String(kSecAttrAccount): NSUserName(),
-            String(kSecAttrService): Bundle.main.bundleIdentifier ?? "BLEUnlock",
-            String(kSecReturnData): kCFBooleanTrue!,
-            String(kSecMatchLimit): kSecMatchLimitOne,
-        ]
-        
+        var query = passwordQuery
+        query[String(kSecReturnData)] = kCFBooleanTrue
+        query[String(kSecMatchLimit)] = kSecMatchLimitOne
+
         var item: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if (status == errSecItemNotFound) {
@@ -532,9 +537,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
         NSApp.activate(ignoringOtherApps: true)
         let response = msg.runModal()
         
-        if (response == .alertFirstButtonReturn) {
-            let pw = txt.stringValue
-            storePassword(pw)
+        if response == .alertFirstButtonReturn && !txt.stringValue.isEmpty {
+            storePassword(txt.stringValue)
         }
     }
     
@@ -553,9 +557,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
         NSApp.activate(ignoringOtherApps: true)
         let response = msg.runModal()
         
-        if (response == .alertFirstButtonReturn) {
-            let val = txt.intValue
-            ble.thresholdRSSI = Int(val)
+        // Ignore empty or out-of-range input: 0 dBm or more would hide every device.
+        if response == .alertFirstButtonReturn,
+           let val = Int(txt.stringValue.trimmingCharacters(in: .whitespaces)),
+           (-127 ... -1).contains(val) {
+            ble.thresholdRSSI = val
             prefs.set(val, forKey: "thresholdRSSI")
         }
     }
@@ -844,7 +850,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
     }
 
     func checkAccessibility() {
-        let key = kAXTrustedCheckOptionPrompt.takeRetainedValue() as String
+        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         if (!AXIsProcessTrustedWithOptions([key: true] as CFDictionary)) {
             // Sometimes Prompt option above doesn't work.
             // Actually trying to send key may open that dialog.
